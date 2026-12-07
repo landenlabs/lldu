@@ -29,3 +29,9 @@ lib/
 
 # Compiled binary
 /lldu/lldu
+
+# Signed distribution / MSIX output (scripts\build-dist.ps1)
+dist/
+*.pfx
+*.msix
+*.appx
