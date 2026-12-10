@@ -22,17 +22,64 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64 x86_64" \
             SYMROOT=$PWD/build \
             build
 
-      - name: Package
-        run: zip lldu-macos.zip build/Release/lldu
+      # Signing: if repo secrets MACOS_CERT_P12_BASE64 (base64 .p12 holding "Developer ID Application"
+      # and optionally "Developer ID Installer" identities) and MACOS_CERT_PASSWORD are set, the binary
+      # and pkg are Developer ID signed; with NOTARY_APPLE_ID / NOTARY_TEAM_ID / NOTARY_PASSWORD
+      # (app-specific password) the pkg is also notarized + stapled. Otherwise the binary is ad-hoc
+      # signed and the pkg is unsigned (see how-to-install.md for opening it on macOS).
+      - name: Import Developer ID certificates
+        id: macsign
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ]; then
+            echo "No MACOS_CERT_P12_BASE64 secret - binary will be ad-hoc signed, pkg unsigned"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpass=$(uuidgen)
+          echo "::add-mask::$kcpass"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kcpass" "$kc" > /dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          ids=$(security find-identity -v "$kc")
+          echo "app=$(echo "$ids" | awk -F'"' '/Developer ID Application/ { print $2; exit }')" >> "$GITHUB_OUTPUT"
+          echo "installer=$(echo "$ids" | awk -F'"' '/Developer ID Installer/ { print $2; exit }')" >> "$GITHUB_OUTPUT"
+
+      - name: Sign + package (pkg installer + zip)
+        env:
+          VERSION_TAG: ${{ github.ref_name }}
+          MAC_APP_IDENTITY: ${{ steps.macsign.outputs.app }}
+          MAC_INSTALLER_IDENTITY: ${{ steps.macsign.outputs.installer }}
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
+        run: |
+          ./scripts/build-dist-mac.sh -v "$VERSION_TAG" -b build/Release/lldu -o dist
+          pkgutil --payload-files dist/*.pkg
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: macos-binary
-          path: lldu-macos.zip
+          path: |
+            dist/*.pkg
+            dist/*.zip
 
   build-windows:
     runs-on: windows-latest
@@ -127,7 +174,8 @@ jobs:
           name: ${{ github.ref_name }}
           prerelease: false
           files: |
-            macos-binary/lldu-macos.zip
+            macos-binary/*.pkg
+            macos-binary/*.zip
             windows-binary/*.zip
             windows-binary/*/lldu.exe
             windows-binary/*/*.msix
@@ -141,7 +189,8 @@ jobs:
           name: Latest Build
           prerelease: true
           files: |
-            macos-binary/lldu-macos.zip
+            macos-binary/*.pkg
+            macos-binary/*.zip
             windows-binary/*.zip
             windows-binary/*/lldu.exe
             windows-binary/*/*.msix

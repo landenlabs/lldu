@@ -55,7 +55,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#define VERSION "v6.09.10"
+#define VERSION "v6.12.10"
 
 #ifdef HAVE_WIN
 #include <direct.h> // _getcwd
@@ -178,12 +178,39 @@ void clearProgress() {
 
 //-------------------------------------------------------------------------------------------------
 // Open, read and parse file.
+// entry (optional) is the directory iterator positioned on this file; on Windows its
+// find data supplies size/link info so no per-file stat() (open+query+close) is needed.
 static
-bool ExamineFile(const lstring& filepath, const lstring& filename) {
+bool ExamineFile(const lstring& filepath, const lstring& filename, const Directory_files* entry = nullptr) {
+    uint64_t fileSize;
+    uint64_t diskSize;
+    uint64_t nlink;
+    bool isLink;
+#ifdef HAVE_WIN
+    uint64_t findSize;
+    if (entry != nullptr && entry->fileSize(findSize)) {
+        fileSize = findSize;
+        nlink = 1;      // not in find data; MSVC stat() reports 1 on NTFS anyway
+        isLink = entry->is_link();
+    } else {
+        struct _stat64 filestat;   // 64-bit st_size; plain 'struct stat' is 32-bit on MSVC
+        if (_stat64(filepath, &filestat) != 0)
+            return false;
+        fileSize = filestat.st_size;
+        nlink = filestat.st_nlink;
+        isLink = false;
+    }
+    diskSize = fileSize;
+#else
     struct stat filestat;
     // Use lstat to avoid following the link to its target
     if (lstat(filepath, &filestat) != 0)
         return false;
+    fileSize = filestat.st_size;
+    diskSize = filestat.st_blocks * 512;    // st_blocks is always in 512-byte units, per POSIX
+    nlink = filestat.st_nlink;
+    isLink = S_ISLNK(filestat.st_mode);
+#endif
 
     lstring ext;
     if (pickPatList.empty()) {
@@ -208,28 +235,22 @@ bool ExamineFile(const lstring& filepath, const lstring& filename) {
     duInfo.ext = ext;
     duInfo.count++;
 
-#ifdef HAVE_WIN
-    size_t diskSize = filestat.st_size;    // filestat.st_size;
-#else
-    size_t diskSize = filestat.st_blocks * 512;    // st_blocks is always in 512-byte units, per POSIX
-#endif
-
-    if (filestat.st_nlink > 1)
+    if (nlink > 1)
         duInfo.hardlinks++;
-    if (S_ISLNK(filestat.st_mode))
+    if (isLink)
         duInfo.softlinks++;
     else {
-        if (filestat.st_nlink > 1 && divByHardlink) {
-            duInfo.diskSize += diskSize / filestat.st_nlink;
-            duInfo.fileSize += filestat.st_size / filestat.st_nlink;
+        if (nlink > 1 && divByHardlink) {
+            duInfo.diskSize += diskSize / nlink;
+            duInfo.fileSize += fileSize / nlink;
         } else {
             duInfo.diskSize += diskSize;
-            duInfo.fileSize += filestat.st_size;
+            duInfo.fileSize += fileSize;
         }
     }
-    
+
     if (verbose) {
-        std::cout << "File:" << filepath << " DiskSize:" << diskSize << " FileSize:" << filestat.st_size << " HardLinks:" << filestat.st_nlink << std::endl;
+        std::cout << "File:" << filepath << " DiskSize:" << diskSize << " FileSize:" << fileSize << " HardLinks:" << nlink << std::endl;
     }
     return true;
 }
@@ -238,7 +259,7 @@ bool ExamineFile(const lstring& filepath, const lstring& filename) {
 //-------------------------------------------------------------------------------------------------
 // Locate matching files which are not in exclude list.
 static
-size_t FindFile(const lstring& fullname, unsigned depth) {
+size_t FindFile(const lstring& fullname, unsigned depth, const Directory_files* entry = nullptr) {
     size_t fileCount = 0;
     lstring name;
     DirUtil::getName(name, fullname);
@@ -248,7 +269,7 @@ size_t FindFile(const lstring& fullname, unsigned depth) {
             && ParseUtil::FileMatches(fullname, includeDirPatList, true)
             && !ParseUtil::FileMatches(name, excludeFilePatList, false)
             && ParseUtil::FileMatches(name, includeFilePatList, true)) {
-        if (ExamineFile(fullname, name)) {
+        if (ExamineFile(fullname, name, entry)) {
             fileCount++;    // includes soft links (size is ignored for soft links)
             if (showFile)
                 std::cout << fullname << std::endl;
@@ -288,7 +309,6 @@ static
 size_t FindFiles(const lstring& dirname, unsigned depth) {
     Directory_files directory(dirname);
     lstring fullname;
-    lstring timeStr;
     size_t fileCount = 0;
 
     struct stat filestat;
@@ -303,11 +323,12 @@ size_t FindFiles(const lstring& dirname, unsigned depth) {
     bool showTotals = summary && (depth == 0) && (dirname.find('*') != string::npos);
 
     while (!Signals::aborted && directory.more()) {
-        time_t endT;
-        ParseUtil::fmtDateTime(timeStr, endT);
+        time_t endT = time(nullptr);   // cheap; formatted date string was unused here
 
         directory.fullName(fullname);
-        if (directory.is_directory()) {
+        // Don't follow directory symlinks/junctions (counted as soft links instead):
+        // a link back to an ancestor would otherwise recurse until MAX_DIR_DEPTH.
+        if (directory.is_directory() && !directory.is_link()) {
             lstring name;
             DirUtil::getName(name, fullname);
 
@@ -366,7 +387,7 @@ size_t FindFiles(const lstring& dirname, unsigned depth) {
                 }
             }
         } else if (fullname.length() > 0) {
-            fileCount += FindFile(fullname, depth);
+            fileCount += FindFile(fullname, depth, &directory);
         }
     }
 
@@ -429,17 +450,23 @@ TreeNode BuildTree(const lstring& dirPath, unsigned depth, unsigned maxTreeDepth
         lstring name;
         DirUtil::getName(name, fullname);
 
-        if (directory.is_directory()) {
+        if (directory.is_directory() && !directory.is_link()) {   // don't follow links (cycles)
             if (!ParseUtil::FileMatches(fullname, excludeDirPatList, false)
                     && !ParseUtil::FileMatches(name, excludeFilePatList, false)) {
                 subdirs.push_back(fullname);
             }
         } else if (fullname.length() > 0) {
             if (TreeFileMatch(fullname, name)) {
-                struct stat filestat;
-                if (lstat(fullname, &filestat) == 0) {
+                uint64_t findSize;
+                if (directory.fileSize(findSize)) {   // Windows: from find data, no stat()
                     own.count++;
-                    own.size += (size_t)filestat.st_size;
+                    own.size += (size_t)findSize;
+                } else {
+                    struct stat filestat;
+                    if (lstat(fullname, &filestat) == 0) {
+                        own.count++;
+                        own.size += (size_t)filestat.st_size;
+                    }
                 }
             }
         }

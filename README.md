@@ -1,8 +1,8 @@
 ﻿<table border="0">
   <tr>
     <td>
-      <!-- VERSION -->v6.09.10<br>
-      <!-- DATE -->13-Sep-2026<br>
+      <!-- VERSION -->v6.12.10<br>
+      <!-- DATE -->10-Dec-2026<br>
       Win & MacOS<br>
       <a href="https://landenlabs.com">Home</a>
     </td>
@@ -34,7 +34,7 @@ Visit home website
 
 Help Banner:
 <pre>
-lldu  Dennis Lang v6.08.01 (LandenLabs.com) Aug 13 2026
+lldu  Dennis Lang v6.12.10 (LandenLabs.com) Dec 10 2026
 
 Des: Directory (disk) used space inventory
 Use: lldu [options] directories...   or  files
@@ -124,6 +124,13 @@ unblock it, extract it, and run `powershell -ExecutionPolicy Bypass -File .\inst
 the script trusts with one UAC prompt. The package puts the `lldu` command on your PATH.
 `uninstall-msix.ps1` removes it again. See [how-to-install.md](how-to-install.md);
 `scripts\build-dist.ps1` builds the signed zip locally.
+
+### Install on macOS
+
+Download `lldu-<version>-macos.pkg` from the [release](https://github.com/landenlabs/lldu/releases)
+and open it; it installs a universal `lldu` in `/usr/local/bin`. A `.zip` with just the binary is
+there too. See the macOS section of [how-to-install.md](how-to-install.md);
+`scripts/build-dist-mac.sh` builds the pkg locally.
 
 ### License
 
