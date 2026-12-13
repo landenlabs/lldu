@@ -55,7 +55,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#define VERSION "v6.12.10"
+#define VERSION "v6.12.11"
 
 #ifdef HAVE_WIN
 #include <direct.h> // _getcwd
